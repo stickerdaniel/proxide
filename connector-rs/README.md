@@ -314,7 +314,8 @@ plus:
   a ChatGPT attachment as `file` (declared in `_meta["openai/fileParams"]`)
   and downloads it with `curl` from `files.oaiusercontent.com` or
   `sdmntpr<region>.oaiusercontent.com` only, over HTTPS, without redirects,
-  within 60 s and 64 MiB. It also takes up to 1 MiB as `content_base64`.
+  within 60 s and 64 MiB. It also takes
+  files up to about 700 KiB as `content_base64`, because the request limit is 1 MiB.
   Optional `sha256` rejects other bytes. Existing files need `overwrite=true`.
 - `edit`
 - `apply_patch`

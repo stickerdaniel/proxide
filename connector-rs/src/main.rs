@@ -4796,6 +4796,7 @@ fn fetch_chatgpt_file(url: &url::Url) -> Result<Vec<u8>> {
     let mut child = Command::new("curl")
         .args([
             "-q",
+            "--globoff",
             "--silent",
             "--show-error",
             "--fail",
@@ -4824,14 +4825,11 @@ fn fetch_chatgpt_file(url: &url::Url) -> Result<Vec<u8>> {
         .write_all(format!("url = \"{url}\"\n").as_bytes())?;
     let output = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let (message, status_code) = stderr
-        .trim()
-        .rsplit_once('\n')
-        .unwrap_or(("", stderr.trim()));
+    let status_code = stderr.trim().rsplit('\n').next().unwrap_or_default();
     if !output.status.success() || status_code != "200" {
         bail!(
-            "ChatGPT file download failed with HTTP {status_code}, nothing was written. The link expires after a while; pass the attachment again. {}",
-            message.trim()
+            "ChatGPT file download failed (HTTP {status_code}, curl exit {}, limit {MAX_UPLOAD_BYTES} bytes); nothing was written. The link expires after a while; pass the attachment again.",
+            output.status.code().unwrap_or(-1)
         );
     }
     if output.stdout.len() > MAX_UPLOAD_BYTES {
@@ -4850,8 +4848,7 @@ fn upload_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> 
         None => None,
     };
     let source = upload_source(args)?;
-    let target = resolve_write_path(&ws, rel)?;
-    let existed = target.exists();
+    let existed = resolve_write_path(&ws, rel)?.exists();
     if existed && !overwrite {
         bail!("path already exists; set overwrite=true to replace it");
     }
@@ -4859,6 +4856,7 @@ fn upload_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> 
         UploadSource::ChatGptFile(url) => fetch_chatgpt_file(&url)?,
         UploadSource::Inline(bytes) => bytes,
     };
+    let target = resolve_write_path(&ws, rel)?;
     let sha256: String = Sha256::digest(&bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -7387,8 +7385,8 @@ fn tool_definition(name: &str, trust_level: TrustLevel) -> Option<Value> {
             let mut def = mutating_tool_def(
                 "upload_file",
                 "Upload File",
-                "Write a binary or text file, such as an image, PDF or ZIP, to a workspace-relative path. Pass a file the user attached in ChatGPT as file, or up to 1 MiB of bytes as content_base64. Optional sha256 rejects the write when the bytes differ. The parent directory must exist. Requires trust_level=execute.",
-                json!({"type":"object","properties":{"workspace_id":{"type":"string"},"path":{"type":"string"},"file":{"type":"object","description":"A file attached in ChatGPT.","properties":{"download_url":{"type":"string"},"file_id":{"type":"string"},"mime_type":{"type":"string"},"file_name":{"type":"string"}},"required":["download_url","file_id"]},"content_base64":{"type":"string","description":"Standard base64 file bytes, at most 1 MiB decoded. Use when the file is not a ChatGPT attachment."},"sha256":{"type":"string","description":"Optional lowercase hex SHA-256 of the expected bytes."},"overwrite":{"type":"boolean","description":"Replace an existing file. Defaults to false."}},"required":["workspace_id","path"]}),
+                "Write a binary or text file, such as an image, PDF or ZIP, to a workspace-relative path. Pass a file the user attached in ChatGPT as file, up to 64 MiB. Pass small files of up to about 700 KiB as content_base64, because the whole request is limited to 1 MiB. Optional sha256 rejects the write when the bytes differ. The parent directory must exist. Requires trust_level=execute.",
+                json!({"type":"object","properties":{"workspace_id":{"type":"string"},"path":{"type":"string"},"file":{"type":"object","description":"A file attached in ChatGPT.","properties":{"download_url":{"type":"string"},"file_id":{"type":"string"},"mime_type":{"type":"string"},"file_name":{"type":"string"}},"required":["download_url","file_id"]},"content_base64":{"type":"string","description":"Standard base64 file bytes. The whole request is limited to 1 MiB, so files above about 700 KiB need file. Use when the file is not a ChatGPT attachment."},"sha256":{"type":"string","description":"Optional lowercase hex SHA-256 of the expected bytes."},"overwrite":{"type":"boolean","description":"Replace an existing file. Defaults to false."}},"required":["workspace_id","path"]}),
                 json!({"type":"object","properties":{"path":{"type":"string"},"created":{"type":"boolean"},"bytes":{"type":"integer"},"sha256":{"type":"string"}},"required":["path","created","bytes","sha256"],"additionalProperties":false}),
             );
             def["_meta"] = json!({"openai/fileParams": ["file"]});
