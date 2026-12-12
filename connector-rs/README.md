@@ -310,6 +310,12 @@ Execute mode is opt-in with `--trust-level execute` and includes review tools
 plus:
 
 - `write`
+- `upload_file`: writes binary files, such as images, PDFs and ZIPs. It takes
+  a ChatGPT attachment as `file` (declared in `_meta["openai/fileParams"]`)
+  and downloads it with `curl` from `files.oaiusercontent.com` or
+  `sdmntpr<region>.oaiusercontent.com` only, over HTTPS, without redirects,
+  within 60 s and 64 MiB. It also takes up to 1 MiB as `content_base64`.
+  Optional `sha256` rejects other bytes. Existing files need `overwrite=true`.
 - `edit`
 - `apply_patch`
 - `move_path`

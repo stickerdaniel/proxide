@@ -51,7 +51,7 @@ Official references:
   state only and do not mutate the workspace. `apply_patch` can optionally take
   an approved `plan_id` with a validated patch summary and mark that plan
   `applied` after a successful patch.
-  `write`, `edit`, `apply_patch`, `move_path`, non-interactive `shell`,
+  `write`, `upload_file`, `edit`, `apply_patch`, `move_path`, non-interactive `shell`,
   managed Git worktrees, branch publishing, PR creation, and PR status refresh
   are implemented only behind `trust_level=execute`.
 - With `state_dir` configured, `show_session` can return a structured snapshot

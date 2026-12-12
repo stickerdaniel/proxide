@@ -32,6 +32,8 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_WRITE_BYTES: usize = 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 1024 * 1024;
+const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+const UPLOAD_FETCH_TIMEOUT_SECS: u64 = 60;
 const MAX_PR_BODY_BYTES: usize = 64 * 1024;
 const MAX_DIFF_BYTES: usize = 64 * 1024;
 const MAX_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -2201,6 +2203,7 @@ fn required_tool_scope(tool: &str) -> Option<&'static str> {
         | "show_edit_plans"
         | "render_edit_plans" => Some("workspace:read"),
         "write"
+        | "upload_file"
         | "edit"
         | "apply_patch"
         | "move_path"
@@ -3519,6 +3522,7 @@ fn recent_change_actions(
                 call.get("tool").and_then(Value::as_str),
                 Some(
                     "write"
+                        | "upload_file"
                         | "edit"
                         | "apply_patch"
                         | "move_path"
@@ -3552,6 +3556,8 @@ fn sanitize_arguments(args: &serde_json::Map<String, Value>) -> Value {
         if matches!(
             key.as_str(),
             "content"
+                | "content_base64"
+                | "file"
                 | "contents"
                 | "text"
                 | "new_text"
@@ -3659,6 +3665,12 @@ fn summarize_result(tool: &str, payload: &Value) -> Value {
             "bytes": payload.get("bytes"),
             "diff_chars": payload.get("diff").and_then(Value::as_str).map(str::len).unwrap_or(0),
             "truncated": payload.get("truncated")
+        }),
+        "upload_file" => json!({
+            "path": payload.get("path"),
+            "created": payload.get("created"),
+            "bytes": payload.get("bytes"),
+            "sha256": payload.get("sha256")
         }),
         "edit" => json!({
             "path": payload.get("path"),
@@ -3860,6 +3872,14 @@ fn call_tool(
                 );
             }
             write_file_tool(state, args)
+        }
+        "upload_file" => {
+            if !workspace_write_enabled(&state.config) {
+                return ToolOutcome::ToolError(
+                    "upload_file requires trust_level=execute and write_mode=workspace".to_string(),
+                );
+            }
+            upload_file_tool(state, args)
         }
         "edit" => {
             if !workspace_write_enabled(&state.config) {
@@ -4710,6 +4730,156 @@ fn write_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> R
         "bytes_after": content.len(),
         "diff": diff,
         "truncated": truncated,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ChatGptFile {
+    download_url: String,
+}
+
+enum UploadSource {
+    ChatGptFile(url::Url),
+    Inline(Vec<u8>),
+}
+
+fn upload_source(args: &serde_json::Map<String, Value>) -> Result<UploadSource> {
+    match (args.get("file"), args.get("content_base64")) {
+        (Some(file), None) => {
+            let file = ChatGptFile::deserialize(file)
+                .map_err(|_| anyhow!("file must be a ChatGPT file object with download_url"))?;
+            Ok(UploadSource::ChatGptFile(chatgpt_file_url(
+                &file.download_url,
+            )?))
+        }
+        (None, Some(Value::String(encoded))) => {
+            let compact: String = encoded
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(compact)
+                .map_err(|_| anyhow!("content_base64 is not valid base64"))?;
+            if bytes.len() > MAX_WRITE_BYTES {
+                bail!("content_base64 exceeds maximum write size; attach the file and pass it as file");
+            }
+            Ok(UploadSource::Inline(bytes))
+        }
+        (None, Some(_)) => bail!("content_base64 must be a string"),
+        _ => bail!("pass exactly one of file or content_base64"),
+    }
+}
+
+fn chatgpt_file_url(raw: &str) -> Result<url::Url> {
+    let url = url::Url::parse(raw).map_err(|_| anyhow!("file.download_url is not a URL"))?;
+    let host = url.host_str().unwrap_or_default();
+    let chatgpt_host = host.strip_suffix(".oaiusercontent.com").is_some_and(|sub| {
+        sub == "files"
+            || sub.strip_prefix("sdmntpr").is_some_and(|region| {
+                !region.is_empty() && region.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+    });
+    let plain = !url.as_str().contains(['"', '\\']);
+    if url.scheme() != "https"
+        || !chatgpt_host
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !plain
+    {
+        bail!("file.download_url must be an https link on files.oaiusercontent.com or sdmntpr<region>.oaiusercontent.com, got host {host:?}");
+    }
+    Ok(url)
+}
+
+fn fetch_chatgpt_file(url: &url::Url) -> Result<Vec<u8>> {
+    let mut child = Command::new("curl")
+        .args([
+            "-q",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--max-time",
+            &UPLOAD_FETCH_TIMEOUT_SECS.to_string(),
+            "--max-filesize",
+            &MAX_UPLOAD_BYTES.to_string(),
+            "--write-out",
+            "%{stderr}%{http_code}",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start curl to fetch the ChatGPT file")?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("curl stdin unavailable"))?
+        .write_all(format!("url = \"{url}\"\n").as_bytes())?;
+    let output = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (message, status_code) = stderr
+        .trim()
+        .rsplit_once('\n')
+        .unwrap_or(("", stderr.trim()));
+    if !output.status.success() || status_code != "200" {
+        bail!(
+            "ChatGPT file download failed with HTTP {status_code}, nothing was written. The link expires after a while; pass the attachment again. {}",
+            message.trim()
+        );
+    }
+    if output.stdout.len() > MAX_UPLOAD_BYTES {
+        bail!("file exceeds maximum upload size of {MAX_UPLOAD_BYTES} bytes");
+    }
+    Ok(output.stdout)
+}
+
+fn upload_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> Result<Value> {
+    let ws = workspace(state, required(args, "workspace_id")?)?;
+    let rel = required(args, "path")?;
+    let overwrite = optional_bool(args, "overwrite")?.unwrap_or(false);
+    let expected_sha256 = match args.get("sha256") {
+        Some(Value::String(hex)) => Some(hex.to_ascii_lowercase()),
+        Some(_) => bail!("sha256 must be a hex string"),
+        None => None,
+    };
+    let source = upload_source(args)?;
+    let target = resolve_write_path(&ws, rel)?;
+    let existed = target.exists();
+    if existed && !overwrite {
+        bail!("path already exists; set overwrite=true to replace it");
+    }
+    let bytes = match source {
+        UploadSource::ChatGptFile(url) => fetch_chatgpt_file(&url)?,
+        UploadSource::Inline(bytes) => bytes,
+    };
+    let sha256: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if let Some(expected) = expected_sha256 {
+        if expected != sha256 {
+            bail!("sha256 mismatch: expected {expected}, got {sha256}; nothing was written");
+        }
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(overwrite)
+        .create_new(!overwrite)
+        .open(&target)?
+        .write_all(&bytes)?;
+    Ok(json!({
+        "path": rel,
+        "created": !existed,
+        "bytes": bytes.len(),
+        "sha256": sha256,
     }))
 }
 
@@ -6947,7 +7117,7 @@ fn tool_names(config: &Config) -> Vec<&'static str> {
     }
 
     if workspace_write_enabled(config) {
-        tools.extend(["write", "edit", "apply_patch", "move_path"]);
+        tools.extend(["write", "upload_file", "edit", "apply_patch", "move_path"]);
         if config.tool_mode != ToolMode::Minimal {
             tools.push("open_worktree");
             if config.tool_mode == ToolMode::Full {
@@ -7213,6 +7383,17 @@ fn tool_definition(name: &str, trust_level: TrustLevel) -> Option<Value> {
             json!({"type":"object","properties":{"workspace_id":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["workspace_id","path","content"]}),
             json!({"type":"object","properties":{"path":{"type":"string"},"created":{"type":"boolean"},"bytes_before":{"type":"integer"},"bytes_after":{"type":"integer"},"diff":{"type":"string"},"truncated":{"type":"boolean"}},"required":["path","created","bytes_before","bytes_after","diff","truncated"],"additionalProperties":false}),
         ),
+        "upload_file" => {
+            let mut def = mutating_tool_def(
+                "upload_file",
+                "Upload File",
+                "Write a binary or text file, such as an image, PDF or ZIP, to a workspace-relative path. Pass a file the user attached in ChatGPT as file, or up to 1 MiB of bytes as content_base64. Optional sha256 rejects the write when the bytes differ. The parent directory must exist. Requires trust_level=execute.",
+                json!({"type":"object","properties":{"workspace_id":{"type":"string"},"path":{"type":"string"},"file":{"type":"object","description":"A file attached in ChatGPT.","properties":{"download_url":{"type":"string"},"file_id":{"type":"string"},"mime_type":{"type":"string"},"file_name":{"type":"string"}},"required":["download_url","file_id"]},"content_base64":{"type":"string","description":"Standard base64 file bytes, at most 1 MiB decoded. Use when the file is not a ChatGPT attachment."},"sha256":{"type":"string","description":"Optional lowercase hex SHA-256 of the expected bytes."},"overwrite":{"type":"boolean","description":"Replace an existing file. Defaults to false."}},"required":["workspace_id","path"]}),
+                json!({"type":"object","properties":{"path":{"type":"string"},"created":{"type":"boolean"},"bytes":{"type":"integer"},"sha256":{"type":"string"}},"required":["path","created","bytes","sha256"],"additionalProperties":false}),
+            );
+            def["_meta"] = json!({"openai/fileParams": ["file"]});
+            def
+        }
         "edit" =>
         mutating_tool_def(
             "edit",
@@ -8781,6 +8962,116 @@ mod tests {
         );
         assert!(!meta_text.contains("secret stdout"));
         assert!(!meta_text.contains("secret stderr"));
+    }
+
+    fn upload_call(state: &AppState, arguments: Value) -> Value {
+        handle_tools_call(
+            state,
+            Some(json!(1)),
+            json!({"name":"upload_file","arguments":arguments}),
+            None,
+        )["result"]
+            .clone()
+    }
+
+    fn execute_state_with_workspace() -> (AppState, PathBuf, String) {
+        let root = temp_project();
+        let mut raw = raw_config(root.clone());
+        raw.trust_level = TrustLevel::Execute;
+        let state = build_state(validate_raw(raw).unwrap()).unwrap();
+        let opened = open_workspace(&state, root.to_str().unwrap()).unwrap();
+        let workspace_id = opened["workspace_id"].as_str().unwrap().to_string();
+        (state, root, workspace_id)
+    }
+
+    #[test]
+    fn upload_file_writes_base64_bytes_unchanged() {
+        let (state, root, ws) = execute_state_with_workspace();
+        let bytes: Vec<u8> = (0..=255u8).chain([0xff, 0xd8, 0x00, 0x0a, 0x0d]).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let sha: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let result = upload_call(
+            &state,
+            json!({"workspace_id":ws,"path":"photo.jpg","content_base64":encoded,"sha256":sha}),
+        );
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(result["structuredContent"]["bytes"], bytes.len());
+        assert_eq!(result["structuredContent"]["sha256"], sha);
+        assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), bytes);
+
+        let again = upload_call(
+            &state,
+            json!({"workspace_id":ws,"path":"photo.jpg","content_base64":"AAAA"}),
+        );
+        assert_eq!(again["isError"], true);
+        assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), bytes);
+
+        let replaced = upload_call(
+            &state,
+            json!({"workspace_id":ws,"path":"photo.jpg","content_base64":"AAAA","overwrite":true}),
+        );
+        assert_eq!(replaced["structuredContent"]["created"], false);
+        assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), vec![0, 0, 0]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn upload_file_rejects_without_writing() {
+        let (state, root, ws) = execute_state_with_workspace();
+        let outside = root.with_extension("outside.bin");
+        let too_large =
+            base64::engine::general_purpose::STANDARD.encode(vec![7u8; MAX_WRITE_BYTES + 1]);
+        let cases = [
+            json!({"workspace_id":ws,"path":"../escape.bin","content_base64":"AAAA"}),
+            json!({"workspace_id":ws,"path":outside,"content_base64":"AAAA"}),
+            json!({"workspace_id":ws,"path":"big.bin","content_base64":too_large}),
+            json!({"workspace_id":ws,"path":"bad.bin","content_base64":"AAAA","sha256":"00"}),
+            json!({"workspace_id":ws,"path":"none.bin"}),
+        ];
+        for arguments in cases {
+            let result = upload_call(&state, arguments.clone());
+            assert_eq!(result["isError"], true, "{arguments}");
+        }
+        assert!(!outside.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn upload_file_fetches_only_chatgpt_file_links() {
+        let (state, root, ws) = execute_state_with_workspace();
+        for url in [
+            "https://files.oaiusercontent.com.example.com/x",
+            "https://example.com/x?files.oaiusercontent.com",
+            "http://files.oaiusercontent.com/x",
+            "https://files.oaiusercontent.com:8443/x",
+            "https://user@files.oaiusercontent.com/x",
+            "https://127.0.0.1/x",
+            "file:///etc/passwd",
+        ] {
+            let result = upload_call(
+                &state,
+                json!({"workspace_id":ws,"path":"a.bin","file":{"download_url":url,"file_id":"file-1"}}),
+            );
+            let error = result["structuredContent"]["error"].as_str().unwrap();
+            assert!(error.contains("oaiusercontent.com"), "{url}: {error}");
+        }
+        assert!(chatgpt_file_url("https://files.oaiusercontent.com/file-1?sig=a").is_ok());
+        assert!(chatgpt_file_url("https://sdmntprwestus.oaiusercontent.com/f?sig=a").is_ok());
+
+        let tools = tool_definitions(&state.config);
+        let upload = tools.iter().find(|t| t["name"] == "upload_file").unwrap();
+        assert_eq!(upload["_meta"]["openai/fileParams"], json!(["file"]));
+        let file = &upload["inputSchema"]["properties"]["file"];
+        for key in ["download_url", "file_id", "mime_type", "file_name"] {
+            assert!(file["properties"][key].is_object(), "{key}");
+        }
+        assert_eq!(file["required"], json!(["download_url", "file_id"]));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

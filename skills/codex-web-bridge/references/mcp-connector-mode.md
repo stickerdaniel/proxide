@@ -132,6 +132,10 @@ separate opt-in with its own trust model and tests:
 
 - All review tools.
 - `write`: create or overwrite scoped UTF-8 text files under the workspace.
+- `upload_file`: write a binary file under the workspace from a ChatGPT
+  attachment (`file`, fetched only from `*.oaiusercontent.com` file hosts, at
+  most 64 MiB) or from up to 1 MiB of `content_base64`, with optional
+  `sha256` check and explicit `overwrite`.
 - `edit`: exact-match UTF-8 text replacement under the workspace.
 - `apply_patch`: apply bounded unified diffs to existing, added, and deleted
   UTF-8 files under the workspace after validating all hunk contexts. Added
