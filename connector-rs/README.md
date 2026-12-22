@@ -172,10 +172,12 @@ agents:
 
 ## Current Tool Surface
 
-Readonly parity with the existing Python reference:
+Readonly tools:
 
 - `open_workspace`
 - `read`
+- `download_file`: returns a workspace file of any type to ChatGPT as an
+  embedded resource, in parts of 900 KiB, up to 64 MiB.
 - `list`
 - `search`
 - `git_status`

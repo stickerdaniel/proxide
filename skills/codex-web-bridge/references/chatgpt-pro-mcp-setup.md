@@ -259,6 +259,8 @@ After the test:
   `--public-base-url` matches the tunnel origin exactly and does not include
   `/mcp`.
 - ChatGPT lists no tools: restart the connector and reconnect the app.
+- ChatGPT misses a tool after a connector update: open the connection at
+  <https://chatgpt.com/plugins>, select **Refresh**, and start a new chat.
 - ChatGPT labels readonly tools as write-capable: ensure the server exposes tool
   `annotations.readOnlyHint` and restart the connector.
 - The local server rejects the workspace: set `allowed_roots` to the exact repo

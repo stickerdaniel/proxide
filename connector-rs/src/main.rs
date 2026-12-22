@@ -34,6 +34,8 @@ const MAX_WRITE_BYTES: usize = 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 1024 * 1024;
 const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const UPLOAD_FETCH_TIMEOUT_SECS: u64 = 60;
+const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+const DOWNLOAD_PART_BYTES: usize = 900 * 1024;
 const MAX_PR_BODY_BYTES: usize = 64 * 1024;
 const MAX_DIFF_BYTES: usize = 64 * 1024;
 const MAX_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -2184,6 +2186,13 @@ fn handle_tools_call(
     record_tool_call(state, session_id, name, arguments, &result);
     match result {
         ToolOutcome::Ok(payload) => rpc_result(req_id, tool_result(name, payload, false)),
+        ToolOutcome::File { payload, resource } => {
+            let mut result = tool_result(name, payload, false);
+            if let Some(content) = result["content"].as_array_mut() {
+                content.push(json!({"type": "resource", "resource": resource}));
+            }
+            rpc_result(req_id, result)
+        }
         ToolOutcome::ToolError(message) => {
             rpc_result(req_id, tool_result(name, json!({"error": message}), true))
         }
@@ -2660,7 +2669,9 @@ fn record_tool_call(
         return;
     };
     let (outcome, result_summary, error) = match result {
-        ToolOutcome::Ok(payload) => ("ok", summarize_result(name, payload), None),
+        ToolOutcome::Ok(payload) | ToolOutcome::File { payload, .. } => {
+            ("ok", summarize_result(name, payload), None)
+        }
         ToolOutcome::ToolError(message) => ("tool_error", json!({}), Some(message.clone())),
         ToolOutcome::ProtocolError(message) => ("protocol_error", json!({}), Some(message.clone())),
     };
@@ -3058,7 +3069,7 @@ fn record_persisted_tool_call(
         return;
     };
     let (outcome, error) = match result {
-        ToolOutcome::Ok(_) => ("ok", None),
+        ToolOutcome::Ok(_) | ToolOutcome::File { .. } => ("ok", None),
         ToolOutcome::ToolError(message) => ("tool_error", Some(truncate_string(message, 240))),
         ToolOutcome::ProtocolError(message) => {
             ("protocol_error", Some(truncate_string(message, 240)))
@@ -3605,6 +3616,13 @@ fn summarize_result(tool: &str, payload: &Value) -> Value {
             "content_chars": payload.get("content").and_then(Value::as_str).map(str::len).unwrap_or(0),
             "truncated": payload.get("truncated")
         }),
+        "download_file" => json!({
+            "path": payload.get("path"),
+            "part": payload.get("part"),
+            "parts": payload.get("parts"),
+            "bytes": payload.get("bytes"),
+            "sha256": payload.get("sha256")
+        }),
         "list" => json!({
             "entries": payload.get("entries").and_then(Value::as_array).map(Vec::len).unwrap_or(0),
             "truncated": payload.get("truncated")
@@ -3800,8 +3818,20 @@ fn summarize_result(tool: &str, payload: &Value) -> Value {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BlobResource {
+    uri: String,
+    mime_type: &'static str,
+    blob: String,
+}
+
 enum ToolOutcome {
     Ok(Value),
+    File {
+        payload: Value,
+        resource: BlobResource,
+    },
     ToolError(String),
     ProtocolError(String),
 }
@@ -3820,6 +3850,12 @@ fn call_tool(
             open_workspace_tool(state, args, path)
         }
         "read" => read_file_tool(state, args),
+        "download_file" => {
+            return match download_file_tool(state, args) {
+                Ok((payload, resource)) => ToolOutcome::File { payload, resource },
+                Err(err) => ToolOutcome::ToolError(err.to_string()),
+            }
+        }
         "list" => list_tool(state, args),
         "search" => search_tool(state, args),
         "git_status" => git_status_tool(state, args),
@@ -4124,6 +4160,68 @@ fn read_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> Re
         "content": content,
         "truncated": truncated_by_read || metadata.len() as usize > MAX_READ_BYTES
     }))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn download_file_tool(
+    state: &AppState,
+    args: &serde_json::Map<String, Value>,
+) -> Result<(Value, BlobResource)> {
+    let ws = workspace(state, required(args, "workspace_id")?)?;
+    let target = resolve_read_target(state, &ws, required(args, "path")?)?;
+    let part = optional_u64(args, "part")?.unwrap_or(1) as usize;
+    let mut bytes = Vec::new();
+    fs::File::open(&target.absolute_path)?
+        .take(MAX_DOWNLOAD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_DOWNLOAD_BYTES {
+        bail!("file exceeds maximum download size of {MAX_DOWNLOAD_BYTES} bytes");
+    }
+    let parts = bytes.len().div_ceil(DOWNLOAD_PART_BYTES).max(1);
+    if part == 0 || part > parts {
+        bail!("part must be between 1 and {parts}");
+    }
+    let chunk = bytes
+        .chunks(DOWNLOAD_PART_BYTES)
+        .nth(part - 1)
+        .unwrap_or_default();
+    let mut file_name: String = target
+        .absolute_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' | '_' => c,
+            _ => '_',
+        })
+        .collect();
+    if parts > 1 {
+        file_name.push_str(&format!(".part{part:03}"));
+    }
+    let resource = BlobResource {
+        uri: format!("workspace-file://{}/{file_name}", Uuid::new_v4().simple()),
+        mime_type: "application/octet-stream",
+        blob: base64::engine::general_purpose::STANDARD.encode(chunk),
+    };
+    Ok((
+        json!({
+            "path": target.display_path,
+            "file_name": file_name,
+            "part": part,
+            "parts": parts,
+            "part_bytes": chunk.len(),
+            "bytes": bytes.len(),
+            "sha256": sha256_hex(&bytes),
+        }),
+        resource,
+    ))
 }
 
 fn list_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> Result<Value> {
@@ -4857,10 +4955,7 @@ fn upload_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> 
         UploadSource::Inline(bytes) => bytes,
     };
     let target = resolve_write_path(&ws, rel)?;
-    let sha256: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let sha256 = sha256_hex(&bytes);
     if let Some(expected) = expected_sha256 {
         if expected != sha256 {
             bail!("sha256 mismatch: expected {expected}, got {sha256}; nothing was written");
@@ -7080,6 +7175,7 @@ fn tool_names(config: &Config) -> Vec<&'static str> {
     let mut tools = vec![
         "open_workspace",
         "read",
+        "download_file",
         "list",
         "search",
         "git_status",
@@ -7164,6 +7260,14 @@ fn tool_definition(name: &str, trust_level: TrustLevel) -> Option<Value> {
             "Read bounded text from a workspace-relative file, or from a configured skill:// entrypoint/resource. Skill resources other than SKILL.md require reading that skill's SKILL.md first.",
             json!({"type":"object","properties":{"workspace_id":{"type":"string"},"path":{"type":"string","description":"Workspace-relative file path, or skill://<skill_id>/SKILL.md / skill://<skill_id>/<resource>."}},"required":["workspace_id","path"]}),
             json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"truncated":{"type":"boolean"}},"required":["path","content","truncated"],"additionalProperties":false}),
+        ),
+        "download_file" =>
+        tool_def(
+            "download_file",
+            "Download File",
+            "Bring a workspace file of any type, such as an image, PDF or ZIP, into this chat as a real file with unchanged bytes, up to 64 MiB. The result attaches the file as an embedded resource, which ChatGPT saves in its sandbox. Files above 900 KiB arrive in parts: call once per part from 1 to parts, join the saved parts in order, and compare the SHA-256 of the joined file with sha256.",
+            json!({"type":"object","properties":{"workspace_id":{"type":"string"},"path":{"type":"string","description":"Workspace-relative file path."},"part":{"type":"integer","minimum":1,"description":"Part to fetch. Defaults to 1."}},"required":["workspace_id","path"]}),
+            json!({"type":"object","properties":{"path":{"type":"string"},"file_name":{"type":"string","description":"Name of the attached file or part."},"part":{"type":"integer"},"parts":{"type":"integer"},"part_bytes":{"type":"integer"},"bytes":{"type":"integer","description":"Size of the whole file."},"sha256":{"type":"string","description":"SHA-256 of the whole file."}},"required":["path","file_name","part","parts","part_bytes","bytes","sha256"],"additionalProperties":false}),
         ),
         "list" =>
         tool_def(
@@ -8171,7 +8275,7 @@ mod tests {
     fn tool_definitions_are_readonly_annotated() {
         let config = config_for_tools(TrustLevel::Readonly);
         let tools = tool_definitions(&config);
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         for tool in tools {
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
             assert_eq!(tool["annotations"]["destructiveHint"], false);
@@ -9014,6 +9118,92 @@ mod tests {
         );
         assert_eq!(replaced["structuredContent"]["created"], false);
         assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), vec![0, 0, 0]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn download_call(state: &AppState, arguments: Value) -> Value {
+        handle_tools_call(
+            state,
+            Some(json!(1)),
+            json!({"name":"download_file","arguments":arguments}),
+            None,
+        )["result"]
+            .clone()
+    }
+
+    #[test]
+    fn download_file_parts_join_to_the_original_bytes() {
+        let (state, root, ws) = execute_state_with_workspace();
+        let bytes: Vec<u8> = (0..DOWNLOAD_PART_BYTES * 2 + 5)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(root.join("Foto ä.jpg"), &bytes).unwrap();
+
+        let mut joined = Vec::new();
+        let mut part = 1;
+        loop {
+            let result = download_call(
+                &state,
+                json!({"workspace_id":ws,"path":"Foto ä.jpg","part":part}),
+            );
+            assert_eq!(result["isError"], false, "{result}");
+            let info = &result["structuredContent"];
+            assert_eq!(result["content"][1]["type"], "resource");
+            let resource = &result["content"][1]["resource"];
+            let name = format!("Foto__.jpg.part{part:03}");
+            assert_eq!(info["file_name"], name);
+            assert!(resource["uri"].as_str().unwrap().ends_with(&name));
+            assert_eq!(info["bytes"], bytes.len());
+            assert_eq!(info["sha256"], sha256_hex(&bytes));
+            let blob = resource["blob"].as_str().unwrap();
+            assert!(blob.len() < 1_300_000);
+            assert!(!info.to_string().contains(blob));
+            joined.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(blob)
+                    .unwrap(),
+            );
+            if info["part"] == info["parts"] {
+                break;
+            }
+            part += 1;
+        }
+        assert_eq!(part, 3);
+        assert_eq!(joined, bytes);
+
+        fs::write(root.join("small.bin"), [0xff, 0x00]).unwrap();
+        let small = download_call(&state, json!({"workspace_id":ws,"path":"small.bin"}));
+        assert_eq!(small["structuredContent"]["file_name"], "small.bin");
+        assert_eq!(small["content"][1]["resource"]["blob"], "/wA=");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn download_file_rejects_without_sending_bytes() {
+        let (state, root, ws) = execute_state_with_workspace();
+        let outside = root.with_extension("outside.bin");
+        fs::write(&outside, "secret").unwrap();
+        fs::write(root.join("a.bin"), "a").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("leak.bin")).unwrap();
+        fs::File::create(root.join("big.bin"))
+            .unwrap()
+            .set_len(MAX_DOWNLOAD_BYTES as u64 + 1)
+            .unwrap();
+        let name = outside.file_name().unwrap().to_str().unwrap();
+        for arguments in [
+            json!({"workspace_id":ws,"path":format!("../{name}")}),
+            json!({"workspace_id":ws,"path":outside}),
+            json!({"workspace_id":ws,"path":"leak.bin"}),
+            json!({"workspace_id":ws,"path":"big.bin"}),
+            json!({"workspace_id":ws,"path":"a.bin","part":0}),
+            json!({"workspace_id":ws,"path":"a.bin","part":2}),
+        ] {
+            let result = download_call(&state, arguments.clone());
+            assert_eq!(result["isError"], true, "{arguments}");
+            assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        }
+        fs::remove_file(outside).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -11185,7 +11375,7 @@ esac
             Some(&session_id),
         )
         .await;
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 22);
         let tools = listed["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|tool| tool["name"] == "render_changes"
             && tool["_meta"]["openai/outputTemplate"] == CHANGES_WIDGET_URI));
