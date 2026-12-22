@@ -75,6 +75,7 @@ const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const GH_BATCH_TIMEOUT: Duration = Duration::from_secs(90);
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
+static FILE_CHANGES: Mutex<()> = Mutex::new(());
 const PRIMARY_ENDPOINT: &str = "/mcp";
 const LEGACY_ENDPOINT: &str = "/rpc";
 const CHANGES_WIDGET_URI: &str = "ui://codex-web-bridge/changes.html";
@@ -4795,6 +4796,7 @@ fn write_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> R
         bail!("content exceeds maximum write size");
     }
     ensure_text_content(content)?;
+    let _changing = FILE_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let target = resolve_write_path(&ws, rel)?;
     let before = read_existing_text_for_mutation(&target)?;
     let before_bytes = before.as_ref().map(|text| text.len()).unwrap_or(0);
@@ -4933,6 +4935,7 @@ fn upload_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> 
         UploadSource::ChatGptFile(url) => fetch_chatgpt_file(&url)?,
         UploadSource::Inline(bytes) => bytes,
     };
+    let _changing = FILE_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let target = resolve_write_path(&ws, rel)?;
     let sha256 = sha256_hex(&bytes);
     if let Some(expected) = expected_sha256 {
@@ -4970,6 +4973,7 @@ fn edit_file_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> Re
         bail!("old_text must be non-empty");
     }
     ensure_text_content(old_text)?;
+    let _changing = FILE_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let target = resolve_file(&ws, rel)?;
     let metadata = fs::metadata(&target)?;
     if metadata.len() as usize > MAX_WRITE_BYTES {
@@ -5020,6 +5024,7 @@ fn move_path_tool(state: &AppState, args: &serde_json::Map<String, Value>) -> Re
     if from_rel == to_rel {
         bail!("from_path and to_path must differ");
     }
+    let _changing = FILE_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let from = resolve_file(&ws, from_rel)?;
     let to = resolve_write_path(&ws, to_rel)?;
     let from_meta = fs::metadata(&from)?;
@@ -5162,6 +5167,7 @@ fn apply_patch_tool(
     let workspace_id = required(args, "workspace_id")?;
     let ws = workspace(state, workspace_id)?;
     let patch = required(args, "patch")?;
+    let _changing = FILE_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let prepared = prepare_patch_files(&ws, patch, true)?;
     let plan_id = optional_short_text(args, "plan_id", 120)?;
     if let Some(plan_id) = &plan_id {
@@ -9364,6 +9370,42 @@ mod tests {
             fs::read_to_string(root.join("src/new.txt")).unwrap(),
             "hello\n"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parallel_edits_of_one_file_keep_every_change() {
+        let (state, root, workspace_id) = execute_state_with_workspace();
+        let file = root.join("shared.txt");
+        let lines = |prefix: &str| -> String {
+            (0..16)
+                .map(|line| format!("{prefix}-{line:02}\n"))
+                .chain(["x".repeat(500_000) + "\n"])
+                .collect()
+        };
+        for _ in 0..5 {
+            fs::write(&file, lines("before")).unwrap();
+            let start = std::sync::Barrier::new(16);
+            thread::scope(|scope| {
+                for line in 0..16 {
+                    let (state, workspace_id, start) = (&state, &workspace_id, &start);
+                    scope.spawn(move || {
+                        let before = format!("before-{line:02}");
+                        let after = format!("after-{line:02}");
+                        let number = line + 1;
+                        let call = if line % 2 == 0 {
+                            json!({"name":"edit","arguments":{"workspace_id":workspace_id,"path":"shared.txt","old_text":before,"new_text":after}})
+                        } else {
+                            json!({"name":"apply_patch","arguments":{"workspace_id":workspace_id,"patch":format!("--- a/shared.txt\n+++ b/shared.txt\n@@ -{number},1 +{number},1 @@\n-{before}\n+{after}\n")}})
+                        };
+                        start.wait();
+                        let response = handle_tools_call(state, Some(json!(1)), call, None);
+                        assert_eq!(response["result"]["isError"], false, "{response}");
+                    });
+                }
+            });
+            assert!(fs::read_to_string(&file).unwrap() == lines("after"));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
