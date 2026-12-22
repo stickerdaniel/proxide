@@ -57,6 +57,8 @@ Readonly mode — **implemented** in root-level `connector-rs/` (see repo README
   It also returns bounded root-level `AGENTS.md`, `CLAUDE.md`, and `CONTEXT.md`
   instructions when present.
 - `read`: read bounded text from a workspace-relative file.
+- `download_file`: return a workspace file of any type to ChatGPT as an
+  embedded resource, in parts of 900 KiB, up to 64 MiB.
 - `search`: search text with ignore rules and bounded results.
 - `list`: list a workspace-relative directory with bounded entries.
 - `git_status`: return branch, HEAD, and short status.
