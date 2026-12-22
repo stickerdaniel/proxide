@@ -1396,24 +1396,17 @@ fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let data = serde_json::to_string_pretty(value)? + "\n";
+    let temporary = path.with_extension("json.tmp");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(data.as_bytes())?;
-        Ok(())
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, data)?;
-        Ok(())
-    }
+    options.open(&temporary)?.write_all(data.as_bytes())?;
+    fs::rename(&temporary, path)?;
+    Ok(())
 }
 
 fn persist_oauth_tokens(oauth: &OAuthRuntime, store: &OAuthTokenStore) -> Result<()> {
@@ -11767,7 +11760,10 @@ esac
                             Some(json!(1)),
                             json!({"name":"open_workspace","arguments":{"path":root}}),
                             Some(&session_id),
-                        )
+                        );
+                        assert!(persisted_session_detail(&state_dir, &session_id)
+                            .unwrap()
+                            .is_some());
                     });
                 }
             });
