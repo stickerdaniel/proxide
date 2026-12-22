@@ -3134,13 +3134,10 @@ where
     let Some(state_dir) = &state.config.state_dir else {
         return;
     };
-    let snapshot = {
-        let mut guard = persisted.lock().unwrap();
-        update(&mut guard);
-        cap_persisted_state(&mut guard);
-        guard.clone()
-    };
-    let _ = persist_state_snapshot(state_dir, &snapshot);
+    let mut guard = persisted.lock().unwrap();
+    update(&mut guard);
+    cap_persisted_state(&mut guard);
+    let _ = persist_state_snapshot(state_dir, &guard);
 }
 
 fn persisted_session_mut<'a>(
@@ -3298,35 +3295,31 @@ where
     let Some(state_dir) = &state.config.state_dir else {
         bail!("state_dir is required for pull request state");
     };
-    let (snapshot, pull_request) = {
-        let mut guard = persisted.lock().unwrap();
-        let Some(idx) =
-            guard
-                .pull_requests
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(idx, pull_request)| {
-                    let workspace_matches = pull_request.workspace_id == workspace_id;
-                    let branch_matches = branch
-                        .map(|branch| pull_request.branch == branch)
-                        .unwrap_or(true);
-                    let url_matches = url
-                        .map(|url| pull_request.url.as_deref() == Some(url))
-                        .unwrap_or(true);
-                    (workspace_matches && branch_matches && url_matches).then_some(idx)
-                })
-        else {
-            bail!("pull request handoff record not found");
-        };
-        let pull_request = &mut guard.pull_requests[idx];
-        update(pull_request)?;
-        pull_request.updated_unix_ms = unix_ms();
-        let pull_request = pull_request.clone();
-        cap_persisted_state(&mut guard);
-        (guard.clone(), pull_request)
+    let mut guard = persisted.lock().unwrap();
+    let Some(idx) = guard
+        .pull_requests
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, pull_request)| {
+            let workspace_matches = pull_request.workspace_id == workspace_id;
+            let branch_matches = branch
+                .map(|branch| pull_request.branch == branch)
+                .unwrap_or(true);
+            let url_matches = url
+                .map(|url| pull_request.url.as_deref() == Some(url))
+                .unwrap_or(true);
+            (workspace_matches && branch_matches && url_matches).then_some(idx)
+        })
+    else {
+        bail!("pull request handoff record not found");
     };
-    persist_state_snapshot(state_dir, &snapshot)?;
+    let pull_request = &mut guard.pull_requests[idx];
+    update(pull_request)?;
+    pull_request.updated_unix_ms = unix_ms();
+    let pull_request = pull_request.clone();
+    cap_persisted_state(&mut guard);
+    persist_state_snapshot(state_dir, &guard)?;
     Ok(pull_request)
 }
 
@@ -3345,33 +3338,28 @@ where
     let Some(state_dir) = &state.config.state_dir else {
         bail!("state_dir is required for pull request state");
     };
-    let (snapshot, pull_request) = {
-        let mut guard = persisted.lock().unwrap();
-        let Some(idx) =
-            guard
-                .pull_requests
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(idx, pull_request)| {
-                    let workspace_matches = pull_request.workspace_id == workspace_id;
-                    let created_matches = pull_request.created_unix_ms == key.created_unix_ms;
-                    let branch_matches = pull_request.branch == key.branch;
-                    let url_matches = pull_request.url == key.url;
-                    (workspace_matches && created_matches && branch_matches && url_matches)
-                        .then_some(idx)
-                })
-        else {
-            bail!("pull request handoff record not found");
-        };
-        let pull_request = &mut guard.pull_requests[idx];
-        update(pull_request)?;
-        pull_request.updated_unix_ms = unix_ms();
-        let pull_request = pull_request.clone();
-        cap_persisted_state(&mut guard);
-        (guard.clone(), pull_request)
+    let mut guard = persisted.lock().unwrap();
+    let Some(idx) = guard
+        .pull_requests
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, pull_request)| {
+            let workspace_matches = pull_request.workspace_id == workspace_id;
+            let created_matches = pull_request.created_unix_ms == key.created_unix_ms;
+            let branch_matches = pull_request.branch == key.branch;
+            let url_matches = pull_request.url == key.url;
+            (workspace_matches && created_matches && branch_matches && url_matches).then_some(idx)
+        })
+    else {
+        bail!("pull request handoff record not found");
     };
-    persist_state_snapshot(state_dir, &snapshot)?;
+    let pull_request = &mut guard.pull_requests[idx];
+    update(pull_request)?;
+    pull_request.updated_unix_ms = unix_ms();
+    let pull_request = pull_request.clone();
+    cap_persisted_state(&mut guard);
+    persist_state_snapshot(state_dir, &guard)?;
     Ok(pull_request)
 }
 
@@ -3430,22 +3418,19 @@ where
     let Some(state_dir) = &state.config.state_dir else {
         bail!("state_dir is required for edit plan state");
     };
-    let (snapshot, plan) = {
-        let mut guard = persisted.lock().unwrap();
-        let Some(plan) = guard
-            .edit_plans
-            .iter_mut()
-            .find(|edit_plan| edit_plan.plan_id == plan_id)
-        else {
-            bail!("edit plan not found: {plan_id}");
-        };
-        update(plan)?;
-        plan.updated_unix_ms = unix_ms();
-        let plan = plan.clone();
-        cap_persisted_state(&mut guard);
-        (guard.clone(), plan)
+    let mut guard = persisted.lock().unwrap();
+    let Some(plan) = guard
+        .edit_plans
+        .iter_mut()
+        .find(|edit_plan| edit_plan.plan_id == plan_id)
+    else {
+        bail!("edit plan not found: {plan_id}");
     };
-    persist_state_snapshot(state_dir, &snapshot)?;
+    update(plan)?;
+    plan.updated_unix_ms = unix_ms();
+    let plan = plan.clone();
+    cap_persisted_state(&mut guard);
+    persist_state_snapshot(state_dir, &guard)?;
     Ok(plan)
 }
 
@@ -11761,6 +11746,36 @@ esac
         );
 
         server.abort();
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(state_dir).unwrap();
+    }
+
+    #[test]
+    fn parallel_tool_calls_leave_every_call_in_the_state_file() {
+        let root = temp_project();
+        let state_dir = temp_project();
+        let mut raw = raw_config(root.clone());
+        raw.state_dir = Some(state_dir.clone());
+        let state = build_state(validate_raw(raw).unwrap()).unwrap();
+        for round in 0..40 {
+            let session_id = format!("sid_{round}");
+            thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        handle_tools_call(
+                            &state,
+                            Some(json!(1)),
+                            json!({"name":"open_workspace","arguments":{"path":root}}),
+                            Some(&session_id),
+                        )
+                    });
+                }
+            });
+            let detail = persisted_session_detail(&state_dir, &session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail["call_count"], 8);
+        }
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(state_dir).unwrap();
     }
