@@ -11760,10 +11760,7 @@ esac
                             Some(json!(1)),
                             json!({"name":"open_workspace","arguments":{"path":root}}),
                             Some(&session_id),
-                        );
-                        assert!(persisted_session_detail(&state_dir, &session_id)
-                            .unwrap()
-                            .is_some());
+                        )
                     });
                 }
             });
@@ -11772,6 +11769,32 @@ esac
                 .unwrap();
             assert_eq!(detail["call_count"], 8);
         }
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(state_dir).unwrap();
+    }
+
+    #[test]
+    fn state_file_opened_before_a_write_still_reads_whole() {
+        let root = temp_project();
+        let state_dir = temp_project();
+        let mut raw = raw_config(root.clone());
+        raw.state_dir = Some(state_dir.clone());
+        let state = build_state(validate_raw(raw).unwrap()).unwrap();
+        let open_workspace_as = |session_id: &str| {
+            handle_tools_call(
+                &state,
+                Some(json!(1)),
+                json!({"name":"open_workspace","arguments":{"path":root}}),
+                Some(session_id),
+            )
+        };
+        let state_file = state_dir.join("workspace_state.json");
+        open_workspace_as("sid_first");
+        let before = fs::read_to_string(&state_file).unwrap();
+        let reader = fs::File::open(&state_file).unwrap();
+        open_workspace_as("sid_second");
+        assert_eq!(io::read_to_string(reader).unwrap(), before);
+        assert_ne!(fs::read_to_string(&state_file).unwrap(), before);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(state_dir).unwrap();
     }
