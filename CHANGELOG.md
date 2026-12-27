@@ -44,3 +44,4 @@
 - Rust connector 的 `shell`、`git push` 和 `gh` 命令在独立进程组中运行，命令退出或超时后结束整个进程组（Unix）；后台进程占住 stdout/stderr 时最多再等 2 秒，并把输出标记为 `truncated`。请求在 `spawn_blocking` 中处理，一个卡住的调用不再阻塞其他请求。
 - Rust connector 的 `initialize` 和 `notifications/initialized` 不再写 connector state；session 在第一次 workspace 或工具调用时才写入。
 - Rust connector 并行处理工具调用时，`workspace_state.json` 不再损坏或丢失记录，读取方也不会看到写了一半的文件。
+- Rust connector 并行修改同一个文件时（`edit`、`apply_patch`、`write`、`upload_file`、`move_path`），不再丢失已报告成功的修改。
